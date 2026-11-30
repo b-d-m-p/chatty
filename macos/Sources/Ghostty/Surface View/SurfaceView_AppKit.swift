@@ -39,6 +39,9 @@ extension Ghostty {
         // The currently active key sequence. The sequence is not active if this is empty.
         @Published var keySequence: [KeyboardShortcut] = []
 
+        // Chat view state (local fork addition). When non-nil, the chat overlay covers the terminal.
+        @Published var chatState: Ghostty.ChatState?
+
         // The current search state. When non-nil, the search overlay should be shown.
         override var searchState: SearchState? {
             didSet {

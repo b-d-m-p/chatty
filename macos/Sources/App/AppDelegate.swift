@@ -228,7 +228,32 @@ class AppDelegate: NSObject,
         ])
     }
 
+    @objc func toggleChatLight(_ sender: NSMenuItem) {
+        let on = !UserDefaults.standard.bool(forKey: Ghostty.chatLightKey)
+        UserDefaults.standard.set(on, forKey: Ghostty.chatLightKey)
+        sender.state = on ? .on : .off
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Chat view toggle (local fork addition)
+        if let viewMenu = menuCommandPalette?.menu {
+            let item = NSMenuItem(
+                title: "Toggle Chat View",
+                action: #selector(BaseTerminalController.toggleChatView(_:)),
+                keyEquivalent: "c")
+            item.keyEquivalentModifierMask = [.command, .option]
+            viewMenu.addItem(.separator())
+            viewMenu.addItem(item)
+
+            let light = NSMenuItem(
+                title: "Light Chat View",
+                action: #selector(toggleChatLight(_:)),
+                keyEquivalent: "")
+            light.target = self
+            light.state = UserDefaults.standard.bool(forKey: Ghostty.chatLightKey) ? .on : .off
+            viewMenu.addItem(light)
+        }
+
         // System settings overrides
         UserDefaults.ghostty.register(defaults: [
             // Disable this so that repeated key events make it through to our terminal views.

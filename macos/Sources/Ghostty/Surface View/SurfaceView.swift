@@ -131,6 +131,13 @@ extension Ghostty {
                     )
                 }
 
+                #if canImport(AppKit)
+                // Chat overlay (local fork addition)
+                if let chatState = surfaceView.chatState {
+                    ChatOverlay(state: chatState, surfaceView: surfaceView)
+                }
+                #endif
+
                 // Show bell border if enabled
                 if ghostty.config.bellFeatures.contains(.border) {
                     BellBorderOverlay(bell: surfaceView.bell)

@@ -1445,6 +1445,10 @@ class BaseTerminalController: NSWindowController,
         }
     }
 
+    @IBAction func toggleChatView(_ sender: Any?) {
+        focusedSurface?.toggleChat()
+    }
+
     @IBAction func find(_ sender: Any) {
         focusedSurface?.find(sender)
     }
