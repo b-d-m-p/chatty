@@ -6,6 +6,11 @@ addition is a chat interface you can toggle over any terminal that is running
 Claude Code, so you can read and answer a session as a conversation and flip
 back to the raw terminal whenever you want.
 
+![The chat view on the left and the same Claude Code session in the terminal on the right](images/chatty/screenshot.png)
+
+_The same session as a chat (left) and in the terminal (right). In the app, one
+shortcut flips between the two._
+
 It installs as its own app (`Chatty.app`, `com.brettpeary.chatty`), so it sits
 next to stock Ghostty without replacing it. It reads the same Ghostty config.
 
