@@ -1,3 +1,81 @@
+# Chatty
+
+Chatty is [Ghostty](https://github.com/ghostty-org/ghostty) with a chat view.
+It is a personal fork for macOS. Everything Ghostty does, it still does. The one
+addition is a chat interface you can toggle over any terminal that is running
+Claude Code, so you can read and answer a session as a conversation and flip
+back to the raw terminal whenever you want.
+
+It installs as its own app (`Chatty.app`, `com.brettpeary.chatty`), so it sits
+next to stock Ghostty without replacing it. It reads the same Ghostty config.
+
+## Using it
+
+1. Open Chatty and run `claude` in any folder.
+2. Press **Option + Command + C**, or choose **View > Toggle Chat View**.
+3. Type in the box at the bottom and press Return. The same shortcut takes you
+   back to the terminal.
+
+**View > Light Chat View** shows the chat in light mode while the terminal keeps
+its own theme.
+
+## What the chat view shows
+
+- Your messages and Claude's replies, with headings, lists, tables and quotes
+- Code blocks, collapsed after 12 lines, with a Copy button
+- Tool steps folded into one row that opens on click
+- Images inline, with a full-size viewer on click
+- `mermaid` blocks as diagrams, and `html` and `svg` blocks as rendered drawings
+- A copy button and a read-aloud button under each response
+
+Read-aloud uses the macOS system voice set in System Settings > Accessibility >
+Spoken Content.
+
+## How it works
+
+The chat view never reads the terminal screen. It finds the Claude Code session
+running on the tab's TTY (`~/.claude/sessions/<pid>.json`), renders that
+session's record (`~/.claude/projects/<dir>/<session>.jsonl`) as a conversation,
+and sends what you type into the terminal as a paste followed by Enter. Nothing
+runs in the background and there is no server.
+
+Rendered `html` and `svg` blocks cannot load anything from the network or run
+their own scripts. Mermaid is bundled, so diagrams work offline.
+
+## Limits
+
+- Replies appear when Claude finishes each message, not word by word.
+- Permission prompts and menus are answered in the terminal. Toggle back for those.
+- It only knows about Claude Code sessions.
+
+## Building
+
+```sh
+zig build -Demit-macos-app=false -Doptimize=ReleaseFast
+cd macos
+xcodebuild -project Ghostty.xcodeproj -scheme Ghostty -configuration ReleaseLocal SYMROOT=$PWD/build build
+cp -R build/ReleaseLocal/Chatty.app /Applications/
+```
+
+Needs Zig 0.17, Xcode, and Xcode's Metal toolchain
+(`xcodebuild -downloadComponent MetalToolchain`).
+
+## Where the changes are
+
+- `macos/Sources/Features/Chat/ChatOverlay.swift`: the whole chat view
+- `macos/Sources/Features/Chat/mermaid.min.js`: the bundled Mermaid renderer
+- Small hooks in `AppDelegate.swift` (menu items), `BaseTerminalController.swift`
+  (the toggle action), `SurfaceView.swift` and `SurfaceView_AppKit.swift` (the overlay)
+- `macos/Ghostty.xcodeproj`: the ReleaseLocal build is named Chatty
+
+Automatic updates are off. Do not use Check for Updates inside Chatty: it points
+at Ghostty's releases and would replace the app with stock Ghostty.
+
+Chatty is not affiliated with or endorsed by the Ghostty project. Ghostty is MIT
+licensed, see `LICENSE`. The original Ghostty README follows.
+
+---
+
 <!-- LOGO -->
 <h1>
 <p align="center">
