@@ -189,6 +189,9 @@ extension Ghostty {
 
         @State private var draft = ""
         @State private var viewer: ChatViewerItem?
+        @State private var attachments: [URL] = []
+        @State private var pasteMonitor: Any?
+        @State private var dropTargeted = false
         @AppStorage(Ghostty.chatLightKey) private var light = false
         @FocusState private var inputFocused: Bool
         @Environment(\.colorScheme) private var systemScheme
@@ -215,7 +218,110 @@ extension Ghostty {
                 }
             }
             .environment(\.colorScheme, light ? .light : systemScheme)
-            .onAppear { inputFocused = true }
+            .overlay {
+                if dropTargeted {
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(ChatTheme.muted, style: StrokeStyle(lineWidth: 2, dash: [6]))
+                        .padding(6)
+                        .allowsHitTesting(false)
+                }
+            }
+            .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { providers in
+                for provider in providers {
+                    _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                        guard let url else { return }
+                        DispatchQueue.main.async { attachments.append(url) }
+                    }
+                }
+                return true
+            }
+            .onAppear {
+                inputFocused = true
+                // Cmd+V is caught here, before the terminal's own key handling can take it.
+                pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { handlePaste($0) }
+            }
+            .onDisappear {
+                if let pasteMonitor { NSEvent.removeMonitor(pasteMonitor) }
+                pasteMonitor = nil
+            }
+        }
+
+        private func handlePaste(_ event: NSEvent) -> NSEvent? {
+            // The chat owns the keyboard when its box has focus, or when focus fell back to
+            // the terminal hidden underneath it (after a click on the conversation, say).
+            let underneath = event.window?.firstResponder === surfaceView
+            guard event.window == surfaceView.window, inputFocused || underneath, viewer == nil
+            else { return event }
+            let isPaste = event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command
+                && event.charactersIgnoringModifiers == "v"
+            guard isPaste else {
+                // ponytail: this key still reaches the terminal, the next one lands in the box.
+                if underneath { inputFocused = true }
+                return event
+            }
+            if attach(from: .general) { return nil }
+            if !underneath, let editor = event.window?.firstResponder as? NSTextView {
+                editor.pasteAsPlainText(nil)
+            } else if let text = NSPasteboard.general.string(forType: .string) {
+                draft += text
+                inputFocused = true
+                // Focusing the box selects its text. Put the cursor at the end instead.
+                DispatchQueue.main.async {
+                    (surfaceView.window?.firstResponder as? NSTextView)?.moveToEndOfDocument(nil)
+                }
+            }
+            return nil
+        }
+
+        /// Copied files are attached by path. A copied picture (a screenshot, an image
+        /// from a browser) is saved as a PNG and attached the same way.
+        private func attach(from pasteboard: NSPasteboard) -> Bool {
+            if let urls = pasteboard.readObjects(
+                forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
+                attachments += urls
+                return true
+            }
+            // Text that also carries a picture (a spreadsheet cell) pastes as text.
+            guard pasteboard.string(forType: .string) == nil,
+                  let image = NSImage(pasteboard: pasteboard),
+                  let tiff = image.tiffRepresentation,
+                  let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:])
+            else { return false }
+            // ponytail: left in the temp folder for macOS to clean up.
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("chatty-paste-\(UUID().uuidString.prefix(8)).png")
+            guard (try? png.write(to: url)) != nil else { return false }
+            attachments.append(url)
+            return true
+        }
+
+        private var attachmentRow: some View {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(attachments, id: \.self) { url in
+                        HStack(spacing: 6) {
+                            if let image = NSImage(contentsOf: url) {
+                                Image(nsImage: image).resizable().scaledToFill()
+                                    .frame(width: 36, height: 36)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                                    .onTapGesture { viewer = .image(image) }
+                            }
+                            Text(url.lastPathComponent).font(.callout).lineLimit(1)
+                            Button {
+                                attachments.removeAll { $0 == url }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(ChatTheme.muted)
+                            .help("Remove")
+                            .accessibilityLabel("Remove \(url.lastPathComponent)")
+                        }
+                        .padding(6)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(ChatTheme.surface))
+                    }
+                }
+            }
         }
 
         private var header: some View {
@@ -268,8 +374,22 @@ extension Ghostty {
         }
 
         private var inputBar: some View {
+            VStack(alignment: .leading, spacing: 8) {
+            if !attachments.isEmpty { attachmentRow }
             HStack(alignment: .bottom, spacing: 8) {
-                TextField("Message Claude", text: $draft, axis: .vertical)
+                Button {
+                    let panel = NSOpenPanel()
+                    panel.allowsMultipleSelection = true
+                    if panel.runModal() == .OK { attachments += panel.urls }
+                } label: {
+                    Image(systemName: "paperclip")
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(ChatTheme.muted)
+                .padding(.bottom, 8)
+                .help("Attach images or files. You can also paste with ⌘V or drop them on the chat.")
+                .accessibilityLabel("Attach files")
+                TextField("Message Claude. ⌘V pastes text and images, or drop files here", text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)
                     .lineLimit(1...8)
                     .focused($inputFocused)
@@ -278,15 +398,21 @@ extension Ghostty {
                     .background(RoundedRectangle(cornerRadius: 8).fill(ChatTheme.surface))
                 Button("Send", action: send)
                     .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !state.found)
+                    .disabled((draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty)
+                        || !state.found)
+            }
             }
             .padding(12)
         }
 
         private func send() {
-            let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Attachments go first as escaped paths, the way a file dragged onto a terminal does.
+            let parts = attachments.map { Ghostty.Shell.escape($0.path) }
+                + [draft.trimmingCharacters(in: .whitespacesAndNewlines)]
+            let text = parts.filter { !$0.isEmpty }.joined(separator: " ")
             guard !text.isEmpty, state.found, let surface = surfaceView.surfaceModel else { return }
             draft = ""
+            attachments = []
             surface.sendText(text)
             // Give the paste a moment to land before submitting it.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
@@ -813,11 +939,21 @@ extension Ghostty {
                             .clipShape(RoundedRectangle(cornerRadius: 8))
                             .onTapGesture { openImage(.image(image)) }
                     } else {
-                    Text(message.text)
-                        .textSelection(.enabled)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(RoundedRectangle(cornerRadius: 12).fill(ChatTheme.surface))
+                    // Image paths sent from the chat box show as pictures, not as paths.
+                    // ponytail: paths with spaces stay as text.
+                    let words = message.text.components(separatedBy: " ")
+                    let images = words.compactMap(ChatImagePath.imagePath)
+                    let rest = words.filter { ChatImagePath.imagePath($0) == nil }.joined(separator: " ")
+                    VStack(alignment: .trailing, spacing: 6) {
+                        ForEach(images, id: \.self) { ChatImageView(source: $0).frame(maxWidth: 320) }
+                        if !rest.isEmpty {
+                            Text(rest)
+                                .textSelection(.enabled)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(RoundedRectangle(cornerRadius: 12).fill(ChatTheme.surface))
+                        }
+                    }
                     }
                 }
             case .assistant:
