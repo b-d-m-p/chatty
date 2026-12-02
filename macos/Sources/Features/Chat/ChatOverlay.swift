@@ -24,6 +24,8 @@ extension Ghostty {
         @Published private(set) var busy = false
         @Published private(set) var sessionName: String?
         @Published private(set) var found = false
+        /// True until the first look for a session, and its conversation, has finished.
+        @Published private(set) var loading = true
         /// Sent from the chat box and not in the session record yet. Shown at once so a send is
         /// never silent: Claude only records a message when it picks it up.
         @Published private(set) var pending: [String] = []
@@ -50,6 +52,7 @@ extension Ghostty {
         private var offset: UInt64 = 0
         private var partial = Data()
         private var timer: Timer?
+        private var reading = false
 
         init(tty: @escaping () -> String?, title: @escaping () -> String) {
             self.tty = tty
@@ -103,6 +106,7 @@ extension Ghostty {
                 // The session ended (or never existed): look again next tick.
                 sessionFile = nil
                 if found { found = false }
+                if loading { loading = false }
                 return
             }
 
@@ -117,31 +121,57 @@ extension Ghostty {
                 partial = Data()
                 messages = []
                 pending = []
+                loading = true
             }
             if transcript == nil { transcript = Self.findTranscript(sessionId: id) }
             if !found { found = true }
             readNewLines()
         }
 
+        /// Reads what was added to the session record. A long conversation is many megabytes,
+        /// so the reading and parsing happen off the main thread and the window stays live.
         private func readNewLines() {
-            guard let transcript, let handle = try? FileHandle(forReadingFrom: transcript) else { return }
-            defer { try? handle.close() }
-            guard (try? handle.seek(toOffset: offset)) != nil,
-                  let data = try? handle.readToEnd(), !data.isEmpty else { return }
-            offset += UInt64(data.count)
-            partial.append(data)
-
-            var added: [Message] = []
-            while let newline = partial.firstIndex(of: 0x0A) {
-                let line = partial.subdata(in: partial.startIndex..<newline)
-                partial.removeSubrange(partial.startIndex...newline)
-                added.append(contentsOf: Self.parse(line: line, nextId: messages.count + added.count))
+            guard !reading else { return }
+            guard let transcript else {
+                if loading { loading = false }
+                return
             }
-            if !added.isEmpty { messages.append(contentsOf: added) }
-            // Each user message that lands in the record settles the oldest pending one.
-            // ponytail: counted, not matched by text, since Claude rewrites pastes and paths.
-            let landed = added.filter { $0.role == .user && $0.image == nil }.count
-            if landed > 0, !pending.isEmpty { pending.removeFirst(min(landed, pending.count)) }
+            reading = true
+            let offset = offset, base = messages.count, id = sessionId
+            var partial = partial
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                var added: [Message] = []
+                var read: UInt64 = 0
+                if let handle = try? FileHandle(forReadingFrom: transcript) {
+                    defer { try? handle.close() }
+                    if (try? handle.seek(toOffset: offset)) != nil,
+                       let data = try? handle.readToEnd(), !data.isEmpty {
+                        read = UInt64(data.count)
+                        partial.append(data)
+                        while let newline = partial.firstIndex(of: 0x0A) {
+                            let line = partial.subdata(in: partial.startIndex..<newline)
+                            partial.removeSubrange(partial.startIndex...newline)
+                            added.append(contentsOf: Self.parse(line: line, nextId: base + added.count))
+                        }
+                    }
+                }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.reading = false
+                    // The session changed while this was reading: drop it, the next tick starts over.
+                    guard self.sessionId == id else { return }
+                    self.offset += read
+                    self.partial = partial
+                    if !added.isEmpty { self.messages.append(contentsOf: added) }
+                    // Each user message that lands in the record settles the oldest pending one.
+                    // ponytail: counted, not matched by text, since Claude rewrites pastes and paths.
+                    let landed = added.filter { $0.role == .user && $0.image == nil }.count
+                    if landed > 0, !self.pending.isEmpty {
+                        self.pending.removeFirst(min(landed, self.pending.count))
+                    }
+                    if self.loading { self.loading = false }
+                }
+            }
         }
 
         /// One line of the session record becomes zero or more chat messages.
@@ -202,6 +232,37 @@ extension Ghostty {
                 }
             }
             return out
+        }
+
+        /// The reply Claude is still writing, read off the terminal screen. The session record
+        /// only gets a reply once it is complete, so without this a long answer shows up late.
+        /// ponytail: leans on Claude Code drawing replies as "⏺ text" with a two space indent.
+        /// If that drawing changes this returns nil and the reply appears when it is finished.
+        static func liveReply(screen: String, after last: String?) -> String? {
+            let lines = screen.components(separatedBy: "\n")
+            guard let start = lines.lastIndex(where: { $0.hasPrefix("⏺ ") }) else { return nil }
+            var text = String(lines[start].dropFirst(2))
+            var previousEmpty = false
+            for line in lines[(start + 1)...] {
+                let empty = line.trimmingCharacters(in: .whitespaces).isEmpty
+                guard empty || line.hasPrefix("  ") else { break }
+                // A tool call draws its result under a ⎿. That is a step, not a reply.
+                if line.contains("⎿") { return nil }
+                let body = line.dropFirst(2)
+                // The terminal wrapped the text at its own width. Join it back into paragraphs,
+                // but keep list items, headings, tables and code on their own lines.
+                let own = empty || previousEmpty || body.first.map { "-*#|`> ".contains($0) || $0.isNumber } ?? true
+                text += (own ? "\n" : " ") + body
+                previousEmpty = empty
+            }
+            text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Once the reply is in the record it is drawn from there. Compare letters only,
+            // since the terminal has already turned the markdown into styling.
+            func key(_ value: String) -> String {
+                String(String.UnicodeScalarView(value.unicodeScalars.filter(CharacterSet.alphanumerics.contains).prefix(40)))
+            }
+            guard !text.isEmpty, last.map({ key($0) != key(text) }) ?? true else { return nil }
+            return text
         }
 
         /// Claude Code keeps one `~/.claude/sessions/<pid>.json` per live session.
@@ -305,7 +366,13 @@ extension Ghostty {
             VStack(spacing: 0) {
                 header
                 Divider()
-                if state.found {
+                if state.loading {
+                    VStack(spacing: 10) {
+                        ProgressView()
+                        Text("Loading the conversation").foregroundStyle(ChatTheme.muted).chatFont(13)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if state.found {
                     conversation
                 } else {
                     empty
@@ -361,6 +428,11 @@ extension Ghostty {
             guard event.window == surfaceView.window, inputFocused || underneath, viewer == nil
             else { return event }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.numericPad, .function])
+            // Escape stops Claude, the same as it does in the terminal.
+            if flags.isEmpty, event.keyCode == 53, state.busy {
+                interrupt()
+                return nil
+            }
             // Shift+Return adds a line. Plain Return sends.
             if flags == .shift, event.keyCode == 36 || event.keyCode == 76,
                let editor = event.window?.firstResponder as? NSTextView {
@@ -509,6 +581,14 @@ extension Ghostty {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
 
+        /// What Claude is writing right now. The state ticks once a second, which redraws this.
+        private var live: String? {
+            guard state.busy else { return nil }
+            return ChatState.liveReply(
+                screen: surfaceView.cachedVisibleContents.get(),
+                after: state.messages.last { $0.role == .assistant }?.text)
+        }
+
         private var conversation: some View {
             ScrollViewReader { proxy in
                 ScrollView {
@@ -518,6 +598,10 @@ extension Ghostty {
                             case .message(let message, let footer): ChatMessageView(message: message, footer: footer)
                             case .steps(let steps): ChatStepsView(steps: steps)
                             }
+                        }
+                        if let live {
+                            ChatMessageView(message: .init(id: -2, role: .assistant, text: live), footer: nil)
+                                .opacity(0.7)
                         }
                         ForEach(Array(state.pending.enumerated()), id: \.offset) { _, text in
                             VStack(alignment: .trailing, spacing: 4) {
@@ -541,6 +625,11 @@ extension Ghostty {
                     proxy.scrollTo("chat-bottom", anchor: .bottom)
                 }
                 .onChange(of: state.pending.count) { _ in
+                    proxy.scrollTo("chat-bottom", anchor: .bottom)
+                }
+                // ponytail: follows the reply as it grows, even if you scrolled up to read.
+                // Add a "stick to bottom only when already there" check if that gets annoying.
+                .onChange(of: live) { _ in
                     proxy.scrollTo("chat-bottom", anchor: .bottom)
                 }
                 .onAppear { proxy.scrollTo("chat-bottom", anchor: .bottom) }
@@ -576,6 +665,10 @@ extension Ghostty {
                     .onSubmit(send)
                     .padding(8)
                     .background(RoundedRectangle(cornerRadius: 8).fill(ChatTheme.surface))
+                if state.busy {
+                    Button("Stop", action: interrupt)
+                        .help("Stop what Claude is doing. Escape does the same.")
+                }
                 Button("Send", action: send)
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled((draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty)
@@ -609,6 +702,13 @@ extension Ghostty {
                 surface.sendKeyEvent(.init(key: .enter, action: .press))
                 surface.sendKeyEvent(.init(key: .enter, action: .release))
             }
+        }
+
+        /// Escape interrupts Claude mid-turn.
+        private func interrupt() {
+            guard let surface = surfaceView.surfaceModel else { return }
+            surface.sendKeyEvent(.init(key: .escape, action: .press))
+            surface.sendKeyEvent(.init(key: .escape, action: .release))
         }
 
         /// Ctrl+Z is Claude Code's detach key: the agent keeps running and the client lets go of it.
