@@ -1412,16 +1412,22 @@ class BaseTerminalController: NSWindowController,
     }
 
     @IBAction func increaseFontSize(_ sender: Any) {
+        // With the chat view up, zoom the chat instead of the terminal behind it.
+        if focusedSurface?.chatState != nil { return Ghostty.chatZoom(by: 0.1) }
         guard let surface = focusedSurface?.surface else { return }
         ghostty.changeFontSize(surface: surface, .increase(1))
     }
 
     @IBAction func decreaseFontSize(_ sender: Any) {
+        // With the chat view up, zoom the chat instead of the terminal behind it.
+        if focusedSurface?.chatState != nil { return Ghostty.chatZoom(by: -0.1) }
         guard let surface = focusedSurface?.surface else { return }
         ghostty.changeFontSize(surface: surface, .decrease(1))
     }
 
     @IBAction func resetFontSize(_ sender: Any) {
+        // With the chat view up, zoom the chat instead of the terminal behind it.
+        if focusedSurface?.chatState != nil { return Ghostty.chatZoom(by: nil) }
         guard let surface = focusedSurface?.surface else { return }
         ghostty.changeFontSize(surface: surface, .reset)
     }

@@ -1899,6 +1899,7 @@ extension Ghostty {
             case uuid
             case title
             case isUserSetTitle
+            case chat
         }
 
         required convenience init(from decoder: Decoder) throws {
@@ -1926,6 +1927,13 @@ extension Ghostty {
                     self.titleFromTerminal = title
                 }
             }
+
+            // A tab that was in chat view comes back in chat view.
+            if try container.decodeIfPresent(Bool.self, forKey: .chat) ?? false {
+                DispatchQueue.main.async { [weak self] in
+                    if self?.chatState == nil { self?.toggleChat() }
+                }
+            }
         }
 
         func encode(to encoder: Encoder) throws {
@@ -1934,6 +1942,7 @@ extension Ghostty {
             try container.encode(id.uuidString, forKey: .uuid)
             try container.encode(title, forKey: .title)
             try container.encode(titleFromTerminal != nil, forKey: .isUserSetTitle)
+            try container.encode(chatState != nil, forKey: .chat)
         }
     }
 }

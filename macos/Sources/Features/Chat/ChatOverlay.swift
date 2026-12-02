@@ -24,8 +24,26 @@ extension Ghostty {
         @Published private(set) var busy = false
         @Published private(set) var sessionName: String?
         @Published private(set) var found = false
+        /// Sent from the chat box and not in the session record yet. Shown at once so a send is
+        /// never silent: Claude only records a message when it picks it up.
+        @Published private(set) var pending: [String] = []
+        /// The session on screen is a background agent (opened with `claude agents` or `claude attach`).
+        @Published private(set) var isAgent = false
+        /// Background agents to offer while no session is on screen.
+        @Published private(set) var agents: [Agent] = []
+        /// Nothing from Claude runs in this terminal, so a command typed into it reaches the shell.
+        @Published private(set) var shellIdle = false
 
-        private let tty: String?
+        struct Agent: Identifiable, Equatable {
+            let id: String
+            let name: String
+            let busy: Bool
+            let cwd: String
+            let file: URL
+        }
+
+        private let tty: () -> String?
+        private let title: () -> String
         private var sessionFile: URL?
         private var sessionId: String?
         private var transcript: URL?
@@ -33,8 +51,13 @@ extension Ghostty {
         private var partial = Data()
         private var timer: Timer?
 
-        init(tty: String?) {
+        init(tty: @escaping () -> String?, title: @escaping () -> String) {
             self.tty = tty
+            self.title = title
+        }
+
+        func sent(_ text: String) {
+            pending.append(text)
         }
 
         func start() {
@@ -55,7 +78,23 @@ extension Ghostty {
             .appendingPathComponent(".claude")
 
         private func poll() {
-            if sessionFile == nil { sessionFile = Self.findSessionFile(tty: tty) }
+            // An agent is only on screen while its client runs here, and the client can switch
+            // agents or detach at any time, so an agent match is checked again on every tick.
+            // ponytail: one ps a second while an agent chat is up. Watch the process if that shows.
+            let tty = tty()?.replacingOccurrences(of: "/dev/", with: "")
+            if isAgent { sessionFile = nil }
+            if sessionFile == nil {
+                let commands = Self.commands(onTTY: tty)
+                let agent = Self.findAgent(commands: commands, title: title())
+                if isAgent != (agent != nil) { isAgent = agent != nil }
+                sessionFile = agent?.file ?? Self.findSessionFile(tty: tty)
+                if sessionFile == nil {
+                    let idle = tty != nil && !commands.contains { $0.contains("claude") }
+                    if shellIdle != idle { shellIdle = idle }
+                    let list = Self.backgroundAgents()
+                    if agents != list { agents = list }
+                }
+            }
             guard let sessionFile,
                   let data = try? Data(contentsOf: sessionFile),
                   let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -77,6 +116,7 @@ extension Ghostty {
                 offset = 0
                 partial = Data()
                 messages = []
+                pending = []
             }
             if transcript == nil { transcript = Self.findTranscript(sessionId: id) }
             if !found { found = true }
@@ -98,30 +138,49 @@ extension Ghostty {
                 added.append(contentsOf: Self.parse(line: line, nextId: messages.count + added.count))
             }
             if !added.isEmpty { messages.append(contentsOf: added) }
+            // Each user message that lands in the record settles the oldest pending one.
+            // ponytail: counted, not matched by text, since Claude rewrites pastes and paths.
+            let landed = added.filter { $0.role == .user && $0.image == nil }.count
+            if landed > 0, !pending.isEmpty { pending.removeFirst(min(landed, pending.count)) }
         }
 
         /// One line of the session record becomes zero or more chat messages.
         static func parse(line: Data, nextId: Int) -> [Message] {
             guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                  let type = obj["type"] as? String, type == "user" || type == "assistant",
+                  let type = obj["type"] as? String,
                   obj["isSidechain"] as? Bool != true,
-                  obj["isMeta"] as? Bool != true,
-                  let message = obj["message"] as? [String: Any]
+                  obj["isMeta"] as? Bool != true
             else { return [] }
+
+            // A message sent while Claude is working is never written as a user message. It is
+            // recorded as a queued command when Claude picks it up, so read it from there.
+            let content: Any?
+            if type == "user" || type == "assistant" {
+                content = (obj["message"] as? [String: Any])?["content"]
+            } else if type == "attachment", let queued = obj["attachment"] as? [String: Any],
+                      queued["type"] as? String == "queued_command" {
+                content = queued["prompt"]
+            } else {
+                return []
+            }
 
             var out: [Message] = []
             func add(_ role: Message.Role, _ text: String) {
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                // A long paste arrives wrapped in pasted_content tags. It is still the user's text.
+                let unwrapped = role == .user
+                    ? text.replacingOccurrences(of: "</?pasted_content[^>]*>", with: "", options: .regularExpression)
+                    : text
+                let trimmed = unwrapped.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { return }
                 // Harness plumbing (command echoes, reminders) arrives as tagged user text.
                 if role == .user && trimmed.hasPrefix("<") { return }
                 out.append(Message(id: nextId + out.count, role: role, text: trimmed))
             }
 
-            let role: Message.Role = type == "user" ? .user : .assistant
-            if let text = message["content"] as? String {
+            let role: Message.Role = type == "assistant" ? .assistant : .user
+            if let text = content as? String {
                 add(role, text)
-            } else if let blocks = message["content"] as? [[String: Any]] {
+            } else if let blocks = content as? [[String: Any]] {
                 for block in blocks {
                     switch block["type"] as? String {
                     case "text":
@@ -148,7 +207,7 @@ extension Ghostty {
         /// Claude Code keeps one `~/.claude/sessions/<pid>.json` per live session.
         /// Pick the one whose process sits on this surface's TTY.
         private static func findSessionFile(tty: String?) -> URL? {
-            guard let tty = tty?.replacingOccurrences(of: "/dev/", with: ""), !tty.isEmpty else { return nil }
+            guard let tty, !tty.isEmpty else { return nil }
             let dir = claudeDir.appendingPathComponent("sessions")
             let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
             let byPid = Dictionary(uniqueKeysWithValues: files.compactMap { url -> (String, URL)? in
@@ -157,21 +216,65 @@ extension Ghostty {
             })
             guard !byPid.isEmpty else { return nil }
 
-            let ps = Process()
-            ps.executableURL = URL(fileURLWithPath: "/bin/ps")
-            ps.arguments = ["-o", "pid=,tty=", "-p", byPid.keys.joined(separator: ",")]
-            let pipe = Pipe()
-            ps.standardOutput = pipe
-            ps.standardError = Pipe()
-            guard (try? ps.run()) != nil else { return nil }
-            let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            ps.waitUntilExit()
-
-            for row in output.split(separator: "\n") {
+            for row in ps(["-o", "pid=,tty=", "-p", byPid.keys.joined(separator: ",")]).split(separator: "\n") {
                 let cols = row.split(separator: " ")
                 if cols.count == 2, cols[1] == Substring(tty) { return byPid[String(cols[0])] }
             }
             return nil
+        }
+
+        /// Live background agents, from their `kind: "bg"` session records.
+        private static func backgroundAgents() -> [Agent] {
+            let dir = claudeDir.appendingPathComponent("sessions")
+            let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+            return files.compactMap { url -> Agent? in
+                guard url.pathExtension == "json",
+                      let data = try? Data(contentsOf: url),
+                      let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      info["kind"] as? String == "bg",
+                      let id = info["jobId"] as? String,
+                      let name = info["name"] as? String, !name.isEmpty
+                else { return nil }
+                return Agent(id: id, name: name, busy: info["status"] as? String == "busy",
+                             cwd: info["cwd"] as? String ?? "", file: url)
+            }.sorted { $0.name < $1.name }
+        }
+
+        /// The background agent this terminal is showing, if any. Neither client has a session of
+        /// its own: `claude attach <id>` names its agent, and `claude agents` only passes on the
+        /// open agent's name, as the tab title.
+        // ponytail: the title match can't tell two agents with one name apart. Ask the daemon if that bites.
+        private static func findAgent(commands: [Substring], title: String) -> Agent? {
+            // What you type is sent to this terminal, so only match while a client owns it.
+            let clients = commands.filter { $0.contains("claude") }.map { $0.split(separator: " ") }
+            guard !clients.isEmpty else { return nil }
+            let agents = backgroundAgents()
+            for words in clients {
+                if let at = words.firstIndex(of: "attach"), at + 1 < words.endIndex,
+                   let agent = agents.first(where: { $0.id == words[at + 1] }) {
+                    return agent
+                }
+            }
+            guard clients.contains(where: { $0.contains("agents") || $0.contains("attach") }) else { return nil }
+            return agents.filter { title.hasSuffix($0.name) }.max { $0.name.count < $1.name.count }
+        }
+
+        private static func commands(onTTY tty: String?) -> [Substring] {
+            guard let tty, !tty.isEmpty else { return [] }
+            return ps(["-t", tty, "-o", "command="]).split(separator: "\n")
+        }
+
+        private static func ps(_ arguments: [String]) -> String {
+            let ps = Process()
+            ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+            ps.arguments = arguments
+            let pipe = Pipe()
+            ps.standardOutput = pipe
+            ps.standardError = Pipe()
+            guard (try? ps.run()) != nil else { return "" }
+            let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            ps.waitUntilExit()
+            return output
         }
 
         private static func findTranscript(sessionId: String) -> URL? {
@@ -193,6 +296,8 @@ extension Ghostty {
         @State private var pasteMonitor: Any?
         @State private var dropTargeted = false
         @AppStorage(Ghostty.chatLightKey) private var light = false
+        @AppStorage(Ghostty.chatBeigeKey) private var beige = false
+        @AppStorage(Ghostty.chatZoomKey) private var zoom = 1.0
         @FocusState private var inputFocused: Bool
         @Environment(\.colorScheme) private var systemScheme
 
@@ -212,12 +317,15 @@ extension Ghostty {
             .foregroundStyle(ChatTheme.text)
             .tint(ChatTheme.muted)
             .environment(\.chatOpenImage) { viewer = $0 }
+            .environment(\.chatZoom, zoom)
             .overlay {
                 if let viewer {
                     ChatImageViewer(item: viewer) { self.viewer = nil }
                 }
             }
-            .environment(\.colorScheme, light ? .light : systemScheme)
+            .environment(\.colorScheme, light || beige ? .light : systemScheme)
+            // The palette is picked when a color resolves, so rebuild to pick up a beige switch.
+            .id(beige)
             .overlay {
                 if dropTargeted {
                     RoundedRectangle(cornerRadius: 8)
@@ -252,8 +360,14 @@ extension Ghostty {
             let underneath = event.window?.firstResponder === surfaceView
             guard event.window == surfaceView.window, inputFocused || underneath, viewer == nil
             else { return event }
-            let isPaste = event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command
-                && event.charactersIgnoringModifiers == "v"
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.numericPad, .function])
+            // Shift+Return adds a line. Plain Return sends.
+            if flags == .shift, event.keyCode == 36 || event.keyCode == 76,
+               let editor = event.window?.firstResponder as? NSTextView {
+                editor.insertNewlineIgnoringFieldEditor(nil)
+                return nil
+            }
+            let isPaste = flags == .command && event.charactersIgnoringModifiers == "v"
             guard isPaste else {
                 // ponytail: this key still reaches the terminal, the next one lands in the box.
                 if underneath { inputFocused = true }
@@ -306,7 +420,7 @@ extension Ghostty {
                                     .clipShape(RoundedRectangle(cornerRadius: 6))
                                     .onTapGesture { viewer = .image(image) }
                             }
-                            Text(url.lastPathComponent).font(.callout).lineLimit(1)
+                            Text(url.lastPathComponent).chatFont(12).lineLimit(1)
                             Button {
                                 attachments.removeAll { $0 == url }
                             } label: {
@@ -326,11 +440,19 @@ extension Ghostty {
 
         private var header: some View {
             HStack(spacing: 8) {
-                Text(state.sessionName ?? "Chat")
-                    .font(.headline)
+                if state.found && state.isAgent {
+                    Button {
+                        detach()
+                    } label: {
+                        Label("Agents", systemImage: "chevron.left")
+                    }
+                    .help("Leave this agent running and go back to the list of agents")
+                }
+                Text(state.found ? state.sessionName ?? "Chat" : "Chat")
+                    .chatFont(13, weight: .semibold)
                 if state.busy {
                     ProgressView().controlSize(.small)
-                    Text("Working").foregroundStyle(ChatTheme.muted).font(.callout)
+                    Text("Working").foregroundStyle(ChatTheme.muted).chatFont(12)
                 }
                 Spacer()
                 Button("Show Terminal") { surfaceView.toggleChat() }
@@ -341,32 +463,84 @@ extension Ghostty {
         }
 
         private var empty: some View {
-            VStack(spacing: 8) {
+            VStack(spacing: 10) {
                 Text("No Claude Code session in this terminal")
-                    .font(.headline)
-                Text("Run claude here and this view fills in by itself.")
-                    .foregroundStyle(ChatTheme.muted)
+                    .chatFont(15, weight: .semibold)
+                if state.agents.isEmpty {
+                    Text("Run claude here and this view fills in by itself.")
+                        .foregroundStyle(ChatTheme.muted)
+                } else {
+                    Text(state.shellIdle
+                        ? "Pick a background agent to open it here, or run claude in the terminal."
+                        : "Something from Claude is already running in this terminal. Use Show Terminal to open an agent from its list, or quit it to pick one here.")
+                        .foregroundStyle(ChatTheme.muted)
+                        .multilineTextAlignment(.center)
+                    VStack(spacing: 8) {
+                        ForEach(state.agents) { agent in
+                            Button {
+                                submit("claude attach \(agent.id)")
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Circle().fill(agent.busy ? ChatTheme.accent : ChatTheme.muted).frame(width: 8, height: 8)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(agent.name).chatFont(14, weight: .semibold)
+                                        Text((agent.busy ? "Working" : "Idle") + " · " + (agent.cwd as NSString).abbreviatingWithTildeInPath)
+                                            .chatFont(12).foregroundStyle(ChatTheme.muted).lineLimit(1).truncationMode(.middle)
+                                    }
+                                    Spacer(minLength: 8)
+                                    Image(systemName: "chevron.right").chatFont(11).foregroundStyle(ChatTheme.muted)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .background(RoundedRectangle(cornerRadius: 8).fill(ChatTheme.surface))
+                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(ChatTheme.border))
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!state.shellIdle)
+                            .accessibilityLabel("Open agent \(agent.name), \(agent.busy ? "working" : "idle")")
+                        }
+                    }
+                    .frame(maxWidth: 460)
+                    .padding(.top, 6)
+                }
             }
+            .padding(ChatTheme.columnMargin)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
 
         private var conversation: some View {
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14) {
+                    LazyVStack(alignment: .leading, spacing: 24) {
                         ForEach(ChatItem.group(state.messages)) { item in
                             switch item {
                             case .message(let message, let footer): ChatMessageView(message: message, footer: footer)
                             case .steps(let steps): ChatStepsView(steps: steps)
                             }
                         }
+                        ForEach(Array(state.pending.enumerated()), id: \.offset) { _, text in
+                            VStack(alignment: .trailing, spacing: 4) {
+                                ChatMessageView(message: .init(id: -1, role: .user, text: text))
+                                Text(state.busy ? "Sent. Claude reads it when it finishes this step." : "Sent")
+                                    .chatFont(11).foregroundStyle(ChatTheme.muted)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                            .opacity(0.7)
+                        }
                     }
-                    .padding(16)
-                    .frame(maxWidth: 820, alignment: .leading)
+                    .chatFont(ChatTheme.bodySize)
+                    .lineSpacing(6)
+                    .padding(.horizontal, ChatTheme.columnMargin)
+                    .padding(.vertical, 24)
+                    .frame(maxWidth: ChatTheme.columnWidth, alignment: .leading)
                     .frame(maxWidth: .infinity)
                     Color.clear.frame(height: 1).id("chat-bottom")
                 }
                 .onChange(of: state.messages.count) { _ in
+                    proxy.scrollTo("chat-bottom", anchor: .bottom)
+                }
+                .onChange(of: state.pending.count) { _ in
                     proxy.scrollTo("chat-bottom", anchor: .bottom)
                 }
                 .onAppear { proxy.scrollTo("chat-bottom", anchor: .bottom) }
@@ -389,10 +563,16 @@ extension Ghostty {
                 .padding(.bottom, 8)
                 .help("Attach images or files. You can also paste with ⌘V or drop them on the chat.")
                 .accessibilityLabel("Attach files")
-                TextField("Message Claude. ⌘V pastes text and images, or drop files here", text: $draft, axis: .vertical)
+                TextField("Message Claude. Shift+Return for a new line, ⌘V pastes text and images", text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)
                     .lineLimit(1...8)
                     .focused($inputFocused)
+                    // The chat box holds the keyboard instead of the terminal under it. Report this
+                    // surface as the focused one anyway, so in a split this side is the active one
+                    // (not dimmed) and menu actions like zoom land here.
+                    .focusedValue(\.ghosttySurfaceView, surfaceView)
+                    .focusedValue(\.ghosttySurfacePwd, surfaceView.pwd)
+                    .focusedValue(\.ghosttySurfaceCellSize, surfaceView.cellSize)
                     .onSubmit(send)
                     .padding(8)
                     .background(RoundedRectangle(cornerRadius: 8).fill(ChatTheme.surface))
@@ -402,7 +582,10 @@ extension Ghostty {
                         || !state.found)
             }
             }
-            .padding(12)
+            .padding(.horizontal, ChatTheme.columnMargin)
+            .padding(.vertical, 12)
+            .frame(maxWidth: ChatTheme.columnWidth)
+            .frame(maxWidth: .infinity)
         }
 
         private func send() {
@@ -410,9 +593,16 @@ extension Ghostty {
             let parts = attachments.map { Ghostty.Shell.escape($0.path) }
                 + [draft.trimmingCharacters(in: .whitespacesAndNewlines)]
             let text = parts.filter { !$0.isEmpty }.joined(separator: " ")
-            guard !text.isEmpty, state.found, let surface = surfaceView.surfaceModel else { return }
+            guard !text.isEmpty, state.found else { return }
             draft = ""
             attachments = []
+            state.sent(text)
+            submit(text)
+        }
+
+        /// Paste a line into the terminal and press Return.
+        private func submit(_ text: String) {
+            guard let surface = surfaceView.surfaceModel else { return }
             surface.sendText(text)
             // Give the paste a moment to land before submitting it.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
@@ -420,13 +610,27 @@ extension Ghostty {
                 surface.sendKeyEvent(.init(key: .enter, action: .release))
             }
         }
+
+        /// Ctrl+Z is Claude Code's detach key: the agent keeps running and the client lets go of it.
+        private func detach() {
+            guard let surface = surfaceView.surfaceModel else { return }
+            let codepoint = UInt32(UInt8(ascii: "z"))
+            surface.sendKeyEvent(.init(key: .z, action: .press, mods: .ctrl, unshiftedCodepoint: codepoint))
+            surface.sendKeyEvent(.init(key: .z, action: .release, mods: .ctrl, unshiftedCodepoint: codepoint))
+        }
     }
 
-    /// Neutral grays, light and dark, following the window's appearance.
+    /// Soft grays, light and dark, following the window's appearance, plus a beige reading palette.
     enum ChatTheme {
-        private static func dynamic(_ light: UInt32, _ dark: UInt32) -> Color {
+        /// Reading size for message text. Code, captions and step rows set their own.
+        static let bodySize: CGFloat = 15
+        /// The conversation and the input box share one centered column.
+        static let columnWidth: CGFloat = 760
+        static let columnMargin: CGFloat = 28
+        private static func dynamic(_ light: UInt32, _ dark: UInt32, _ beige: UInt32) -> Color {
             Color(nsColor: NSColor(name: nil) { appearance in
-                let hex = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+                let hex = UserDefaults.standard.bool(forKey: Ghostty.chatBeigeKey) ? beige
+                    : appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
                 return NSColor(
                     srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
                     green: CGFloat((hex >> 8) & 0xFF) / 255,
@@ -435,11 +639,13 @@ extension Ghostty {
             })
         }
 
-        static let background = dynamic(0xFFFFFF, 0x0E0F11)
-        static let surface = dynamic(0xF4F4F5, 0x1A1B1E)
-        static let border = dynamic(0xE4E4E7, 0x2A2C31)
-        static let text = dynamic(0x18181B, 0xEDEDEF)
-        static let muted = dynamic(0x71717A, 0x8A8F98)
+        // Off-white and off-black on purpose: pure white on pure black is harsh over a long read.
+        static let background = dynamic(0xFAFAF8, 0x1B1C1F, 0xF3DFB8)
+        static let surface = dynamic(0xF0F0EE, 0x25262A, 0xEAD0A0)
+        static let border = dynamic(0xE0E0DD, 0x34363C, 0xD9B983)
+        static let text = dynamic(0x3F3F46, 0xBFC0C7, 0x503A22)
+        static let muted = dynamic(0x6E6E76, 0x8E929B, 0x77592F)
+        static let accent = dynamic(0xB4532F, 0xD97757, 0xA9481A)
     }
 
     enum ChatViewerItem {
@@ -555,7 +761,7 @@ extension Ghostty {
                 .accessibilityLabel(speaker.speaking == id ? "Stop reading" : "Read aloud")
             }
             .buttonStyle(.plain)
-            .font(.callout)
+            .chatFont(12)
             .foregroundStyle(ChatTheme.muted)
             .padding(.top, 2)
         }
@@ -605,16 +811,18 @@ extension Ghostty {
         @State private var open = false
 
         var body: some View {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 6) {
                 Button {
                     open.toggle()
                 } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: open ? "chevron.down" : "chevron.right").font(.caption2)
-                        Text(steps.count == 1 ? "1 step" : "\(steps.count) steps").font(.callout.weight(.medium))
+                    HStack(spacing: 8) {
+                        Image(systemName: "wrench.and.screwdriver").chatFont(11)
+                        Text(steps.count == 1 ? "1 step" : "\(steps.count) steps").chatFont(12, weight: .medium)
                         if !open, let last = steps.last {
-                            Text(last.text).font(.system(.caption, design: .monospaced)).lineLimit(1).truncationMode(.tail)
+                            Text(last.text).chatFont(11, design: .monospaced).lineLimit(1).truncationMode(.tail)
                         }
+                        Spacer(minLength: 8)
+                        Image(systemName: open ? "chevron.down" : "chevron.right").chatFont(10)
                     }
                     .foregroundStyle(ChatTheme.muted)
                     .contentShape(Rectangle())
@@ -623,13 +831,19 @@ extension Ghostty {
                 if open {
                     ForEach(steps) { step in
                         Text(step.text)
-                            .font(.system(.caption, design: .monospaced))
+                            .chatFont(11, design: .monospaced)
                             .foregroundStyle(ChatTheme.muted)
                             .lineLimit(2)
-                            .padding(.leading, 16)
+                            .padding(.leading, 22)
                     }
                 }
             }
+            .lineSpacing(2)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 8).fill(ChatTheme.surface))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(ChatTheme.border))
         }
     }
 
@@ -646,26 +860,27 @@ extension Ghostty {
             let shown = long && !expanded ? lines.prefix(Self.limit).joined(separator: "\n") : code
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
-                    Text(language.isEmpty ? "code" : language).font(.caption).foregroundStyle(ChatTheme.muted)
+                    Text(language.isEmpty ? "code" : language).chatFont(10).foregroundStyle(ChatTheme.muted)
                     Spacer()
                     Button("Copy") {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(code, forType: .string)
                     }
-                    .buttonStyle(.plain).font(.caption).foregroundStyle(ChatTheme.muted)
+                    .buttonStyle(.plain).chatFont(10).foregroundStyle(ChatTheme.muted)
                 }
                 .padding(.horizontal, 10).padding(.vertical, 5)
                 Divider()
                 ScrollView(.horizontal, showsIndicators: false) {
                     Text(shown)
-                        .font(.system(.callout, design: .monospaced))
+                        .chatFont(12, design: .monospaced)
+                        .lineSpacing(3)
                         .textSelection(.enabled)
-                        .padding(10)
+                        .padding(12)
                 }
                 if long {
                     Divider()
                     Button(expanded ? "Show less" : "Show \(lines.count - Self.limit) more lines") { expanded.toggle() }
-                        .buttonStyle(.plain).font(.caption).foregroundStyle(ChatTheme.muted)
+                        .buttonStyle(.plain).chatFont(10).foregroundStyle(ChatTheme.muted)
                         .padding(.horizontal, 10).padding(.vertical, 5)
                 }
             }
@@ -791,7 +1006,7 @@ extension Ghostty {
                         .onTapGesture { openImage(.image(image)) }
                         .help(source)
                 } else {
-                    Text(source).font(.system(.callout, design: .monospaced)).foregroundStyle(ChatTheme.muted)
+                    Text(source).chatFont(12, design: .monospaced).foregroundStyle(ChatTheme.muted)
                 }
             }
         }
@@ -896,16 +1111,16 @@ extension Ghostty {
             if let page {
                 VStack(alignment: .leading, spacing: 0) {
                     HStack {
-                        Text(kind.rawValue).font(.caption).foregroundStyle(ChatTheme.muted)
+                        Text(kind.rawValue).chatFont(10).foregroundStyle(ChatTheme.muted)
                         Spacer()
                         Button(showCode ? "Preview" : "Code") { showCode.toggle() }
-                            .buttonStyle(.plain).font(.caption).foregroundStyle(ChatTheme.muted)
+                            .buttonStyle(.plain).chatFont(10).foregroundStyle(ChatTheme.muted)
                     }
                     .padding(.horizontal, 10).padding(.vertical, 5)
                     Divider()
                     if showCode {
                         ScrollView(.horizontal, showsIndicators: false) {
-                            Text(source).font(.system(.callout, design: .monospaced)).textSelection(.enabled).padding(10)
+                            Text(source).chatFont(12, design: .monospaced).textSelection(.enabled).padding(10)
                         }
                     } else {
                         ChatWebView(html: page, allowScript: kind == .mermaid, transparent: kind != .html, height: $height)
@@ -949,15 +1164,22 @@ extension Ghostty {
                         if !rest.isEmpty {
                             Text(rest)
                                 .textSelection(.enabled)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(RoundedRectangle(cornerRadius: 12).fill(ChatTheme.surface))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .background(RoundedRectangle(cornerRadius: 14).fill(ChatTheme.surface))
                         }
                     }
                     }
                 }
             case .assistant:
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 12) {
+                    // Marks where each new reply starts.
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkle").chatFont(10)
+                        Text("Claude").chatFont(12, weight: .semibold)
+                    }
+                    .foregroundStyle(ChatTheme.accent)
+                    .accessibilityAddTraits(.isHeader)
                     ForEach(Array(ChatBlock.parse(message.text).enumerated()), id: \.offset) { _, block in
                         blockView(block)
                     }
@@ -971,15 +1193,17 @@ extension Ghostty {
         private func blockView(_ block: ChatBlock) -> some View {
             switch block {
             case .heading(let level, let text):
-                Text(Self.inline(text)).font(level <= 2 ? .title3.weight(.semibold) : .headline).padding(.top, 4)
+                Text(Self.inline(text))
+                    .chatFont(level <= 2 ? 19 : 16, weight: .semibold)
+                    .padding(.top, 10)
             case .paragraph(let text):
                 Text(Self.inline(text)).textSelection(.enabled)
             case .item(let indent, let marker, let text):
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(marker).foregroundStyle(ChatTheme.muted)
                     Text(Self.inline(text)).textSelection(.enabled)
                 }
-                .padding(.leading, CGFloat(indent) * 14 + 4)
+                .padding(.leading, CGFloat(indent) * 18 + 4)
             case .code(let language, let text):
                 if let kind = ChatRenderedView.Kind(rawValue: language.lowercased()) {
                     ChatRenderedView(kind: kind, source: text)
@@ -989,7 +1213,7 @@ extension Ghostty {
             case .image(let source):
                 ChatImageView(source: source)
             case .table(let rows):
-                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                Grid(alignment: .leading, horizontalSpacing: 20, verticalSpacing: 9) {
                     ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
                         GridRow {
                             ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
@@ -999,10 +1223,11 @@ extension Ghostty {
                         if index < rows.count - 1 { Divider() }
                     }
                 }
-                .padding(10)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(ChatTheme.border))
+                .padding(14)
+                .lineSpacing(3)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(ChatTheme.border))
             case .quote(let text):
-                HStack(spacing: 8) {
+                HStack(spacing: 12) {
                     Rectangle().fill(ChatTheme.border).frame(width: 3)
                     Text(Self.inline(text)).foregroundStyle(ChatTheme.muted).textSelection(.enabled)
                 }
@@ -1022,11 +1247,38 @@ extension Ghostty {
     }
 }
 
+private struct ChatZoomKey: EnvironmentKey {
+    static let defaultValue: Double = 1
+}
+
+/// Every chat font goes through here so the terminal's zoom shortcuts scale the chat too.
+private struct ChatFont: ViewModifier {
+    let size: CGFloat
+    let weight: Font.Weight
+    let design: Font.Design
+    @Environment(\.chatZoom) private var zoom
+
+    func body(content: Content) -> some View {
+        content.font(.system(size: size * zoom, weight: weight, design: design))
+    }
+}
+
+private extension View {
+    func chatFont(_ size: CGFloat, weight: Font.Weight = .regular, design: Font.Design = .default) -> some View {
+        modifier(ChatFont(size: size, weight: weight, design: design))
+    }
+}
+
 private struct ChatOpenImageKey: EnvironmentKey {
     static let defaultValue: (Ghostty.ChatViewerItem) -> Void = { _ in }
 }
 
 extension EnvironmentValues {
+    var chatZoom: Double {
+        get { self[ChatZoomKey.self] }
+        set { self[ChatZoomKey.self] = newValue }
+    }
+
     var chatOpenImage: (Ghostty.ChatViewerItem) -> Void {
         get { self[ChatOpenImageKey.self] }
         set { self[ChatOpenImageKey.self] = newValue }
@@ -1036,6 +1288,19 @@ extension EnvironmentValues {
 extension Ghostty {
     /// UserDefaults key: show the chat view in light mode whatever the terminal theme is.
     static let chatLightKey = "ghosttyChatLight"
+
+    /// UserDefaults key: show the chat view in the beige reading palette. Wins over light and dark.
+    static let chatBeigeKey = "ghosttyChatBeige"
+
+    /// UserDefaults key: chat text scale, shared by every chat view.
+    static let chatZoomKey = "ghosttyChatZoom"
+
+    /// Step the chat text scale. `nil` resets it.
+    static func chatZoom(by step: Double?) {
+        let defaults = UserDefaults.standard
+        let current = defaults.object(forKey: chatZoomKey) as? Double ?? 1
+        defaults.set(step.map { min(2.5, max(0.7, current + $0)) } ?? 1, forKey: chatZoomKey)
+    }
 }
 
 extension Ghostty.SurfaceView {
@@ -1046,7 +1311,9 @@ extension Ghostty.SurfaceView {
             self.chatState = nil
             window?.makeFirstResponder(self)
         } else {
-            let state = Ghostty.ChatState(tty: surfaceModel?.ttyName)
+            let state = Ghostty.ChatState(
+                tty: { [weak self] in self?.surfaceModel?.ttyName },
+                title: { [weak self] in self?.title ?? "" })
             chatState = state
             state.start()
         }

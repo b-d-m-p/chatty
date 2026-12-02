@@ -24,6 +24,9 @@ next to stock Ghostty without replacing it. It reads the same Ghostty config.
 **View > Light Chat View** shows the chat in light mode while the terminal keeps
 its own theme.
 
+**View > Beige Chat View** is a reading mode: warm beige paper with dark brown
+text, whatever the terminal theme is. It wins over light and dark while it is on.
+
 ## What the chat view shows
 
 - Your messages and Claude's replies, with headings, lists, tables and quotes
@@ -44,6 +47,16 @@ session's record (`~/.claude/projects/<dir>/<session>.jsonl`) as a conversation,
 and sends what you type into the terminal as a paste followed by Enter. Nothing
 runs in the background and there is no server.
 
+Background agents work too. With the chat view on in a tab where nothing from
+Claude is running, it lists your background agents: click one and Chatty runs
+`claude attach <id>` in that terminal and shows the agent as a chat. **Agents** in
+the header sends Ctrl+Z, Claude Code's detach key, which leaves the agent running
+and brings the list back. An agent opened from `claude agents` shows as a chat as
+well, matched by the tab title (the agent's name).
+
+With `window-save-state = always` in the Ghostty config, a tab that was in chat
+view comes back in chat view after a restart, at the agent list.
+
 Rendered `html` and `svg` blocks cannot load anything from the network or run
 their own scripts. Mermaid is bundled, so diagrams work offline.
 
@@ -52,6 +65,7 @@ their own scripts. Mermaid is bundled, so diagrams work offline.
 - Replies appear when Claude finishes each message, not word by word.
 - Permission prompts and menus are answered in the terminal. Toggle back for those.
 - It only knows about Claude Code sessions.
+- In `claude agents`, two agents with the same name can't be told apart.
 
 ## Building
 
@@ -59,8 +73,11 @@ their own scripts. Mermaid is bundled, so diagrams work offline.
 zig build -Demit-macos-app=false -Doptimize=ReleaseFast
 cd macos
 xcodebuild -project Ghostty.xcodeproj -scheme Ghostty -configuration ReleaseLocal SYMROOT=$PWD/build build
-cp -R build/ReleaseLocal/Chatty.app /Applications/
+rm -rf /Applications/Chatty.app && cp -R build/ReleaseLocal/Chatty.app /Applications/
 ```
+
+Quit Chatty before the last line. Copying over the installed app in place makes
+macOS reject its code signature ("can't be opened"), so the old copy is removed first.
 
 Needs Zig 0.17, Xcode, and Xcode's Metal toolchain
 (`xcodebuild -downloadComponent MetalToolchain`).

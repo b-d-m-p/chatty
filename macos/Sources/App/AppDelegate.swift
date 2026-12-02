@@ -228,9 +228,11 @@ class AppDelegate: NSObject,
         ])
     }
 
-    @objc func toggleChatLight(_ sender: NSMenuItem) {
-        let on = !UserDefaults.standard.bool(forKey: Ghostty.chatLightKey)
-        UserDefaults.standard.set(on, forKey: Ghostty.chatLightKey)
+    /// Flips the chat view setting whose UserDefaults key the menu item carries.
+    @objc func toggleChatSetting(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String else { return }
+        let on = !UserDefaults.standard.bool(forKey: key)
+        UserDefaults.standard.set(on, forKey: key)
         sender.state = on ? .on : .off
     }
 
@@ -245,13 +247,13 @@ class AppDelegate: NSObject,
             viewMenu.addItem(.separator())
             viewMenu.addItem(item)
 
-            let light = NSMenuItem(
-                title: "Light Chat View",
-                action: #selector(toggleChatLight(_:)),
-                keyEquivalent: "")
-            light.target = self
-            light.state = UserDefaults.standard.bool(forKey: Ghostty.chatLightKey) ? .on : .off
-            viewMenu.addItem(light)
+            for (title, key) in [("Light Chat View", Ghostty.chatLightKey), ("Beige Chat View", Ghostty.chatBeigeKey)] {
+                let setting = NSMenuItem(title: title, action: #selector(toggleChatSetting(_:)), keyEquivalent: "")
+                setting.target = self
+                setting.representedObject = key
+                setting.state = UserDefaults.standard.bool(forKey: key) ? .on : .off
+                viewMenu.addItem(setting)
+            }
         }
 
         // System settings overrides
