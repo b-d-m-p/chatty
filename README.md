@@ -14,6 +14,27 @@ shortcut flips between the two._
 It installs as its own app (`Chatty.app`, `com.brettpeary.chatty`), so it sits
 next to stock Ghostty without replacing it. It reads the same Ghostty config.
 
+## Installing
+
+Download the latest `Chatty-x.y.z.dmg` from this repo's **Releases** page, open
+it, and drag Chatty into Applications.
+
+Chatty is not signed with an Apple developer certificate, so macOS blocks it the
+first time ("Apple could not verify..." or "can't be opened"). Allow it once,
+either way:
+
+- Run this in Terminal, then open Chatty normally:
+
+  ```sh
+  xattr -dr com.apple.quarantine /Applications/Chatty.app
+  ```
+
+- Or try to open Chatty once, then go to **System Settings > Privacy & Security**,
+  scroll to the message about Chatty, and click **Open Anyway**.
+
+You only do this once per download. To build it yourself instead, see
+[Building](#building).
+
 ## Using it
 
 1. Open Chatty and run `claude` in any folder.
