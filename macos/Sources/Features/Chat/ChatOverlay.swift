@@ -627,6 +627,17 @@ extension Ghostty {
         /// The conversation and the input box share one centered column.
         static let columnWidth: CGFloat = 760
         static let columnMargin: CGFloat = 28
+
+        /// The whole chat is drawn one weight lighter than it is named, so it reads delicate
+        /// instead of chunky: regular text is light, semibold headings are medium.
+        static func lighter(_ weight: Font.Weight) -> Font.Weight {
+            switch weight {
+            case .bold, .heavy, .black: return .semibold
+            case .semibold: return .medium
+            case .medium: return .regular
+            default: return .light
+            }
+        }
         private static func dynamic(_ light: UInt32, _ dark: UInt32, _ beige: UInt32) -> Color {
             Color(nsColor: NSColor(name: nil) { appearance in
                 let hex = UserDefaults.standard.bool(forKey: Ghostty.chatBeigeKey) ? beige
@@ -1140,6 +1151,7 @@ extension Ghostty {
         let message: ChatState.Message
         var footer: String?
         @Environment(\.chatOpenImage) private var openImage
+        @Environment(\.chatZoom) private var zoom
 
         var body: some View {
             switch message.role {
@@ -1193,15 +1205,15 @@ extension Ghostty {
         private func blockView(_ block: ChatBlock) -> some View {
             switch block {
             case .heading(let level, let text):
-                Text(Self.inline(text))
+                Text(inline(text, size: level <= 2 ? 19 : 16))
                     .chatFont(level <= 2 ? 19 : 16, weight: .semibold)
                     .padding(.top, 10)
             case .paragraph(let text):
-                Text(Self.inline(text)).textSelection(.enabled)
+                Text(inline(text)).textSelection(.enabled)
             case .item(let indent, let marker, let text):
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(marker).foregroundStyle(ChatTheme.muted)
-                    Text(Self.inline(text)).textSelection(.enabled)
+                    Text(inline(text)).textSelection(.enabled)
                 }
                 .padding(.leading, CGFloat(indent) * 18 + 4)
             case .code(let language, let text):
@@ -1217,7 +1229,7 @@ extension Ghostty {
                     ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
                         GridRow {
                             ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
-                                Text(Self.inline(cell)).fontWeight(index == 0 ? .semibold : .regular).textSelection(.enabled)
+                                Text(inline(cell)).fontWeight(ChatTheme.lighter(index == 0 ? .semibold : .regular)).textSelection(.enabled)
                             }
                         }
                         if index < rows.count - 1 { Divider() }
@@ -1229,7 +1241,7 @@ extension Ghostty {
             case .quote(let text):
                 HStack(spacing: 12) {
                     Rectangle().fill(ChatTheme.border).frame(width: 3)
-                    Text(Self.inline(text)).foregroundStyle(ChatTheme.muted).textSelection(.enabled)
+                    Text(inline(text)).foregroundStyle(ChatTheme.muted).textSelection(.enabled)
                 }
             case .rule:
                 Divider()
@@ -1237,12 +1249,22 @@ extension Ghostty {
         }
 
         /// Inline markdown (bold, italics, code, links) with line breaks kept.
-        private static func inline(_ text: String) -> AttributedString {
+        /// Bold is drawn semibold, a step down like every other weight in the chat. `size` is the
+        /// size of the text around it, since a run with its own font no longer inherits one.
+        private func inline(_ text: String, size: CGFloat = ChatTheme.bodySize) -> AttributedString {
             let options = AttributedString.MarkdownParsingOptions(
                 interpretedSyntax: .inlineOnlyPreservingWhitespace,
                 failurePolicy: .returnPartiallyParsedIfPossible
             )
-            return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+            guard var parsed = try? AttributedString(markdown: text, options: options) else { return AttributedString(text) }
+            for run in parsed.runs {
+                guard let intent = run.inlinePresentationIntent, intent.contains(.stronglyEmphasized),
+                      !intent.contains(.code) else { continue }
+                parsed[run.range].inlinePresentationIntent = intent.subtracting(.stronglyEmphasized)
+                let font = Font.system(size: size * zoom, weight: ChatTheme.lighter(.bold))
+                parsed[run.range].font = intent.contains(.emphasized) ? font.italic() : font
+            }
+            return parsed
         }
     }
 }
@@ -1259,7 +1281,7 @@ private struct ChatFont: ViewModifier {
     @Environment(\.chatZoom) private var zoom
 
     func body(content: Content) -> some View {
-        content.font(.system(size: size * zoom, weight: weight, design: design))
+        content.font(.system(size: size * zoom, weight: Ghostty.ChatTheme.lighter(weight), design: design))
     }
 }
 
